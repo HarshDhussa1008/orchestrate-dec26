@@ -27,17 +27,22 @@ from agent.metrics import Candidate, build_candidates, summarize
 from common.config import REQ
 from common.data import case_evidence, load_brief
 
-PROMPT_VERSION = "plan-v2"
+PROMPT_VERSION = "plan-v3.2"
 
 SYSTEM = """You are the analyst on a marketing agency's budget review. You receive a JSON fact sheet for ONE client request.
 All numbers, eligibility checks, limits and the budget allocation in it were computed by deterministic code from evidence
 reported on or before the request's as_of date. The allocation is FINAL: do not change, add or second-guess amounts.
 
 Your job is to write the narrative parts of the plan, using only the fact sheet:
-- rationale: at most 4 short sentences. Answer the request's specific question (it often asks for a figure such as a
-  cushion, a per-$100 rate, a gap, or what one more failure would do: use the precomputed values in the facts).
-  Say how the plan fits the client's goal, budget and secondary limit. Mention pending results and when they settle
-  when they matter (compare settle dates to decision_deadline).
+- decision: at most 2 sentences and 60 words. What is funded, where, how much, and why it fits the client's goal,
+  budget and secondary limit (name the binding cap). Mention a pending result only if it affects the decision.
+- answers: one entry per item in facts.asks, by ask_id, each at most 2 sentences and 50 words. Answer that ask
+  directly and concretely (a figure, an ad, a place, a yes/no). Figures such as cushions, per-$100 rates, gaps or
+  what one more failure would do are precomputed in the facts: use them. If an ask is about a test or creative,
+  the answer summarises it and the detail goes in proposed_tests / creative_recommendations.
+  Answers are read right after the decision: never repeat what the decision or an earlier answer already said.
+  If the decision fully answers an ask (e.g. "which ad, where, how much"), its answer is exactly "Covered above."
+- Style: plain sentences, money as $12 or $12.50 (never "USD"), rates as 5.45%, IDs as given.
 - analyzed_comparisons: one entry per completed A/B test listed in facts.completed_tests (use its comparison_id).
   State what varied and what was held fixed, from the test's own description; give credit to a specific element only
   if the test isolated it. finding: how both metrics moved for each arm, which arms meet the limit, and whether this
@@ -62,9 +67,12 @@ _NN = {"type": ["number", "null"]}
 _SA = {"type": "array", "items": _S}
 SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["rationale", "analyzed_comparisons", "proposed_tests", "creative_recommendations"],
+    "required": ["decision", "answers", "analyzed_comparisons", "proposed_tests", "creative_recommendations"],
     "properties": {
-        "rationale": _S,
+        "decision": _S,
+        "answers": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["ask_id", "answer"],
+            "properties": {"ask_id": {"type": "integer"}, "answer": _S}}},
         "analyzed_comparisons": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["comparison_id", "varied", "held_fixed", "finding"],
@@ -123,6 +131,35 @@ def _what_if(c: dict, op: str, limit: float) -> dict:
             "rate_if_one_more_count_same_cohort": one_more,
             "rate_if_one_fewer_count_same_cohort": round(100 * (num - 1) / den, 2) if num >= 1 else None,
             "additional_counts_tolerated_same_cohort": int(tol)}
+
+
+# ---------------- asks ----------------
+
+# Sentences that start with one of these verbs (or end in "?") ask for something the plan must answer.
+# Sentences starting with Count/Credit/Use/Require/Keep/Round/Account are definitions or constraints to obey.
+_ASK_VERBS = {
+    "explain", "give", "decide", "propose", "report", "check", "review", "say", "suggest", "assess", "specify",
+    "divide", "compare", "book", "recommend", "find", "calculate", "reconcile", "inspect", "state", "show", "match",
+    "design", "identify", "reserve", "build", "apply", "work", "put", "pick", "select", "approve", "translate",
+    "turn", "price", "commit", "draft", "sketch", "rebuild", "recover", "read", "tell", "stress-test", "split",
+    "fund", "choose", "estimate", "name", "list", "describe", "determine", "justify", "quantify", "confirm",
+    "rank", "allocate", "place", "flag", "write", "outline", "test", "verify", "prioritize", "prioritise", "lay",
+}
+
+
+def extract_asks(question: str) -> list[str]:
+    sents = re.split(r"(?<=[.?!])\s+(?=[A-Z‘“'\"])", question.strip())
+    asks = []
+    for sent in sents:
+        words = re.findall(r"[A-Za-z][A-Za-z-]*", sent)
+        if not words:
+            continue
+        first = words[0].lower()
+        if first == "then" and len(words) > 1:
+            first = words[1].lower()
+        if sent.rstrip().endswith("?") or first in _ASK_VERBS:
+            asks.append(sent.strip())
+    return asks or [question.strip()]
 
 
 # ---------------- facts ----------------
@@ -195,6 +232,7 @@ def build_facts(case: pd.Series, ev: dict, cands: list[Candidate], allocs, unall
                                          REQ.budget_usd, REQ.objective, REQ.success_event, REQ.outcome_value_usd,
                                          REQ.incentive_cost_usd, REQ.secondary_metric, REQ.secondary_operator,
                                          REQ.secondary_limit_pct)},
+        "asks": [{"ask_id": i, "ask": a} for i, a in enumerate(extract_asks(case[REQ.question]), 1)],
         "brief": load_brief(case[REQ.campaign_id]),
         "funding_rule": "Fund only client ads in eligible scopes whose primary result is confirmed and whose secondary "
                         "metric is confirmed and meets the limit; fill in rank order up to the lowest of ad cap, "
@@ -241,9 +279,40 @@ def validate(reply: dict, facts: dict) -> list[str]:
                 date.fromisoformat(t["result_needed_by"])
             except ValueError:
                 errs.append(f"result_needed_by not YYYY-MM-DD: {t['result_needed_by']}")
-    if not reply.get("rationale", "").strip():
-        errs.append("empty rationale")
+    want_asks = {a["ask_id"] for a in facts["asks"]}
+    got_asks = [a["ask_id"] for a in reply.get("answers", [])]
+    if sorted(got_asks) != sorted(want_asks):
+        errs.append(f"answers must cover each ask_id exactly once: expected {sorted(want_asks)}, got {got_asks}")
+    for a in reply.get("answers", []):
+        if not a["answer"].strip():
+            errs.append(f"ask {a['ask_id']}: empty answer")
+        elif _words(a["answer"]) > 50:
+            errs.append(f"SOFT ask {a['ask_id']}: answer too long ({_words(a['answer'])} words; max 50)")
+    dec = reply.get("decision", "")
+    if not dec.strip():
+        errs.append("empty decision")
+    elif _words(dec) > 60:
+        errs.append(f"SOFT decision too long ({_words(dec)} words; max 60)")
+    if re.search(r"\bUSD\s?\d", json.dumps(reply)):
+        errs.append('SOFT write money as $12, not "USD 12"')
     return errs
+
+
+def _words(t: str) -> int:
+    return len(t.split())
+
+
+def _sentences(t: str) -> int:
+    # Count sentence ends, ignoring decimals ("5.45%") and IDs.
+    return max(1, len(re.findall(r"[.?!](?=\s+[A-Z(\"“$]|\s*$)", t.strip())))
+
+
+def compose_rationale(reply: dict) -> str:
+    """Decision first, then one short answer per ask, in ask order."""
+    # "Covered above." marks an ask the decision already answers; drop it wherever the model put it.
+    strip = lambda t: re.sub(r"\s*\bCovered above\.?\s*", " ", t, flags=re.I).strip()
+    answers = [strip(a["answer"]) for a in sorted(reply.get("answers", []), key=lambda a: a["ask_id"])]
+    return " ".join(x for x in [strip(reply["decision"]), *answers] if x).strip()
 
 
 # ---------------- assembly ----------------
@@ -327,8 +396,9 @@ def _fallback_reply(facts: dict) -> dict:
     alloc = facts["allocation_final"]
     parts = [f"Fund {a['ad_id']} in {a['scope_id']} with ${a['amount']}" for a in alloc] or ["Fund nothing"]
     return {
-        "rationale": "; ".join(parts) + f". ${facts['unallocated_budget_usd']} stays unallocated because no other "
-                     "eligible ad has a confirmed result that meets the secondary limit.",
+        "decision": "; ".join(parts) + f". ${facts['unallocated_budget_usd']} stays unallocated because no other "
+                    "eligible ad has a confirmed result that meets the secondary limit.",
+        "answers": [],
         "analyzed_comparisons": [{"comparison_id": t["comparison_id"], "varied": [t["arms"][0]["changed_element"][:200]],
                                   "held_fixed": [t["arms"][0]["held_fixed"][:200]],
                                   "finding": "; ".join(f"{a['arm_id']}: primary {a['primary_value']}, secondary "
@@ -350,7 +420,7 @@ def make_plan(case: pd.Series, chain: FallbackChain) -> tuple[dict, dict]:
     facts = build_facts(case, ev, cands, allocs, unallocated)
 
     prompt = "FACT SHEET (JSON):\n" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-    attempts, reply, source = [], None, "fallback"
+    attempts, reply, source, best_soft = [], None, "fallback", None
     for attempt in range(2):
         req = LLMRequest(system=SYSTEM, prompt=prompt, schema=SCHEMA, purpose=f"{PROMPT_VERSION}#{attempt}",
                          case_id=case[REQ.case_id])
@@ -363,12 +433,20 @@ def make_plan(case: pd.Series, chain: FallbackChain) -> tuple[dict, dict]:
             attempts.append({"attempt": attempt, "provider": resp.provider, "note": "no model output"})
             break
         errs = validate(resp.data, facts)
+        hard = [e for e in errs if not e.startswith("SOFT ")]
         attempts.append({"attempt": attempt, "provider": resp.provider, "model": resp.model, "cache_hit": resp.cache_hit,
                          "validation_errors": errs, "reply": resp.data})
-        if not errs:
-            reply, source = resp.data, f"{resp.provider}:{resp.model}"
+        if not hard:
+            # Soft issues (length, money style) earn one retry but never cost us a correct reply.
+            best_soft = (resp.data, f"{resp.provider}:{resp.model}")
+            if not errs or attempt == 1:
+                reply, source = best_soft
+                break
+        elif attempt == 1 and best_soft:
+            reply, source = best_soft
             break
-        prompt += "\n\nYOUR PREVIOUS REPLY WAS REJECTED:\n- " + "\n- ".join(errs) + "\nFix these and reply again."
+        prompt += ("\n\nYOUR PREVIOUS REPLY WAS REJECTED:\n- " + "\n- ".join(e.removeprefix("SOFT ") for e in errs)
+                   + "\nFix these and reply again.")
     if reply is None:
         reply = _fallback_reply(facts)
 
@@ -398,7 +476,7 @@ def make_plan(case: pd.Series, chain: FallbackChain) -> tuple[dict, dict]:
         "creative_recommendations_json": reply["creative_recommendations"],
         "comparisons_json": _clean(comparisons),
         "evidence_refs_json": _evidence_refs(case, facts, cands, allocs, reply),
-        "rationale": reply["rationale"].strip(),
+        "rationale": compose_rationale(reply),
     }
     trace = {
         "case_id": case[REQ.case_id], "prompt_version": PROMPT_VERSION, "narrative_source": source,
