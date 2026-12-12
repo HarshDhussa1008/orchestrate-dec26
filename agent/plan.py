@@ -27,7 +27,7 @@ from agent.metrics import Candidate, build_candidates, summarize
 from common.config import REQ
 from common.data import case_evidence, load_brief
 
-PROMPT_VERSION = "plan-v3.2"
+PROMPT_VERSION = "plan-v3.3"
 
 SYSTEM = """You are the analyst on a marketing agency's budget review. You receive a JSON fact sheet for ONE client request.
 All numbers, eligibility checks, limits and the budget allocation in it were computed by deterministic code from evidence
@@ -52,6 +52,9 @@ Your job is to write the narrative parts of the plan, using only the fact sheet:
   and secondary results that would switch the plan. If the request states a test price, fill price_per_arm_usd,
   arms_count and one_time_fees_usd (numbers copied from the request; do not add them up). If it states a date the
   result is needed by, fill result_needed_by (YYYY-MM-DD) and delivery_days/reporting_days if stated.
+- Peer ads (ads with source "peer", and facts.peer_benchmarks) may inspire a creative idea, but use peer performance
+  as a benchmark only if the goal, audience and measurement window are comparable; say so explicitly when they are not
+  (peer reports often measure a different event, as their measurement_definition shows).
 - creative_recommendations: only when the request asks about the creative, a new creative, an edit, or a test of a
   creative element. Cite the exact line of copy, image detail or video timestamp (mm:ss–mm:ss from the segment data)
   in reference, and the source ID it came from in source_id.
@@ -214,13 +217,29 @@ def build_facts(case: pd.Series, ev: dict, cands: list[Candidate], allocs, unall
                          "cta_clicks_per_100_playbacks_at_start":
                              round(100 * s["cta_clicks"] / s["playbacks_at_start"], 2) if s["playbacks_at_start"] else None})
 
-    used_ads = {c.ad_id for c in cands}
+    peers = []
+    ps = ev["peer_scopes"].set_index("scope_id") if len(ev["peer_scopes"]) else None
+    for _, d in ev["peer_deliveries"].iterrows():
+        o = ev["outcomes"][ev["outcomes"]["delivery_id"] == d["delivery_id"]]
+        sc = ev["secondary"][ev["secondary"]["delivery_id"] == d["delivery_id"]]
+        s_ = ps.loc[d["scope_id"]]
+        peers.append({
+            "delivery_id": d["delivery_id"], "ad_id": d["ad_id"], "scope_id": d["scope_id"],
+            "scope": " / ".join(str(s_[k]) for k in ("country", "region", "audience", "platform", "channel", "language")
+                                if pd.notna(s_[k])),
+            "delivery_date": d["delivery_date"], "spend": d["spend_usd"], "impressions": d["impressions"],
+            "clicks": d["clicks"],
+            "reports": o[["report_id", "event", "stage", "count", "status", "measurement_definition"]].to_dict("records"),
+            "secondary": sc[["report_id", "metric", "numerator", "denominator", "window_days", "status"]].to_dict("records"),
+        })
+
+    used_ads = {c.ad_id for c in cands} | set(ev["peer_deliveries"]["ad_id"])
     def _txt(v):  # NaN is truthy, so `v or ""` is not enough
         return v if isinstance(v, str) and v else None
 
     ads = [{"ad_id": a["ad_id"], "source": a["ad_source"], "brand": _txt(a["brand"]), "cta": _txt(a["cta"]),
             "copy": (_txt(a["ad_copy"]) or "")[:600] or None, "media_path": _txt(a["media_path"])}
-           for _, a in ev["ads"].iterrows() if a["ad_id"] in used_ads or a["ad_source"] == "campaign"]
+           for _, a in ev["ads"].iterrows() if a["ad_id"] in used_ads or a["campaign_id"] == case[REQ.campaign_id]]
 
     nonauth = ev["outcomes_all_visible"]
     nonauth = nonauth[~nonauth["authoritative"]]
@@ -242,6 +261,7 @@ def build_facts(case: pd.Series, ev: dict, cands: list[Candidate], allocs, unall
         "candidates": cand_rows,
         "completed_tests": tests,
         "video_segments": seg_rows,
+        "peer_benchmarks": peers,
         "ads": ads,
         "limits_in_force": ev["limits"].to_dict("records"),
         "limits_announced_not_yet_effective": ev["limits_upcoming"].to_dict("records"),

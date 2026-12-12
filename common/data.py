@@ -174,9 +174,19 @@ def case_evidence(case: pd.Series) -> dict[str, pd.DataFrame]:
     scopes = load_table("case_scopes")
     scopes = scopes[scopes["case_id"] == case[REQ.case_id]]
 
-    dr = load_table("delivery_report")
-    dr = visible(dr[dr["scope_id"].isin(scopes["scope_id"])], TABLES["delivery_report"], as_of)
-    dids = set(dr["delivery_id"])
+    all_scopes = load_table("case_scopes")
+    all_dr = load_table("delivery_report")
+    dr = visible(all_dr[all_dr["scope_id"].isin(scopes["scope_id"])], TABLES["delivery_report"], as_of)
+
+    # Peer benchmarks: competitor placements carry no case_id. Keep the deliveries there whose
+    # ad is a peer ad of this campaign. They are evidence only and are never funding candidates.
+    ads_all = load_table("ads")
+    peer_ads = set(ads_all.loc[(ads_all["campaign_id"] == case[REQ.campaign_id]) & (ads_all["ad_source"] == "peer"), "ad_id"])
+    peer_scopes = all_scopes[all_scopes["case_id"].isna()]
+    peer_dr = visible(all_dr[all_dr["scope_id"].isin(peer_scopes["scope_id"]) & all_dr["ad_id"].isin(peer_ads)],
+                      TABLES["delivery_report"], as_of)
+    peer_scopes = peer_scopes[peer_scopes["scope_id"].isin(peer_dr["scope_id"])]
+    dids = set(dr["delivery_id"]) | set(peer_dr["delivery_id"])
 
     def by_delivery(name: str, versioned: bool) -> pd.DataFrame:
         t = load_table(name)
@@ -186,12 +196,13 @@ def case_evidence(case: pd.Series) -> dict[str, pd.DataFrame]:
     lim = load_table("ad_limits")
     lim_now, lim_next = limits_in_force(lim[lim["scope_id"].isin(scopes["scope_id"])], as_of)
 
-    ads = load_table("ads")
-    ads = ads[(ads["campaign_id"] == case[REQ.campaign_id]) | ads["ad_id"].isin(dr["ad_id"])]
+    ads = ads_all[(ads_all["campaign_id"] == case[REQ.campaign_id]) | ads_all["ad_id"].isin(dr["ad_id"])]
 
     out = {
         "scopes": scopes.reset_index(drop=True),
         "deliveries": dr.reset_index(drop=True),
+        "peer_scopes": peer_scopes.reset_index(drop=True),
+        "peer_deliveries": peer_dr.reset_index(drop=True),
         "outcomes": by_delivery("outcome_reports", versioned=True),
         "outcomes_all_visible": by_delivery("outcome_reports", versioned=False),  # for restatement notes
         "secondary": by_delivery("secondary_reports", versioned=True),
@@ -202,7 +213,7 @@ def case_evidence(case: pd.Series) -> dict[str, pd.DataFrame]:
         "ads": ads.reset_index(drop=True),
     }
     for name, tbl in [("outcomes_all_visible", "outcome_reports"), ("secondary", "secondary_reports"),
-                      ("deliveries", "delivery_report"), ("ab_tests", "ab_tests"),
+                      ("deliveries", "delivery_report"), ("peer_deliveries", "delivery_report"), ("ab_tests", "ab_tests"),
                       ("video_segments", "video_segment_metrics"), ("limits", "ad_limits")]:
         assert_no_leak(out[name], TABLES[tbl], as_of)
     return out
