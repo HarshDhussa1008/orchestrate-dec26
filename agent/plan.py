@@ -429,8 +429,13 @@ def _fallback_reply(facts: dict) -> dict:
     }
 
 
-def make_plan(case: pd.Series, chain: FallbackChain) -> tuple[dict, dict]:
-    """Returns (output_row, trace)."""
+class ModelUnavailable(RuntimeError):
+    """No backend could answer (e.g. plan usage limit, Ollama down). Raised only with require_model=True."""
+
+
+def make_plan(case: pd.Series, chain: FallbackChain, require_model: bool = False) -> tuple[dict, dict]:
+    """Returns (output_row, trace). With require_model, a case whose model step cannot run at all
+    raises ModelUnavailable instead of silently using the deterministic fallback text."""
     ev = case_evidence(case)
     cands = build_candidates(case, ev)
     allocs, unallocated = allocate(cands, float(case[REQ.budget_usd]), case[REQ.objective])
@@ -448,6 +453,8 @@ def make_plan(case: pd.Series, chain: FallbackChain) -> tuple[dict, dict]:
             resp = chain.complete(req)
         except LLMError as e:
             attempts.append({"attempt": attempt, "error": str(e)})
+            if require_model:
+                raise ModelUnavailable(f"{case[REQ.case_id]}: {e}") from e
             break
         if resp.data is None:                       # offline backend
             attempts.append({"attempt": attempt, "provider": resp.provider, "note": "no model output"})

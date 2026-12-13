@@ -60,6 +60,9 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--allow-fallback", action="store_true",
+                    help="let a case use the deterministic fallback text when no model backend can answer "
+                         "(default: allowed for partial runs, NOT for the full scored run)")
     a = ap.parse_args()
 
     run_dir = CODE_ROOT / "runs" / a.run_id
@@ -71,7 +74,8 @@ def main() -> None:
 
     rows, failures, t0 = {}, {}, time.time()
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futs = {pool.submit(make_plan, case, chain): case[REQ.case_id] for _, case in reqs.iterrows()}
+        require_model = full_scored and not a.allow_fallback
+        futs = {pool.submit(make_plan, case, chain, require_model): case[REQ.case_id] for _, case in reqs.iterrows()}
         for i, f in enumerate(as_completed(futs), 1):
             cid = futs[f]
             try:
