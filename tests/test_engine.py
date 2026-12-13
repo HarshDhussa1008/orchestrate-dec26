@@ -48,3 +48,25 @@ def test_every_plan_passes_independent_check(which):
         cands, allocs, left = _run(c)
         assert check_plan(allocs, left, cands, float(c.budget_usd)) == [], c.case_id
         assert left >= 0 and all(a.amount > 0 for a in allocs)
+
+
+def _scored(case_id):
+    r = load_requests("scored")
+    return r[r.case_id == case_id].iloc[0]
+
+
+@pytest.mark.parametrize("case_id,expect,left", [
+    ("case_282", [("ad_34", "scope_471", 150)], 0),     # reservation: $9.40 signed beats $6.00 despite fewer orders
+    ("case_470", [], 135),                               # both reservations project negative net -> leave it open
+    ("case_296", [("ad_124", "scope_1402", 155)], 0),   # question terms $18 vs $25, effective before as_of
+])
+def test_signed_contribution_terms_drive_net_value(case_id, expect, left):
+    _, allocs, unallocated = _run(_scored(case_id))
+    assert sorted((a.ad_id, a.scope_id, a.amount) for a in allocs) == expect
+    assert unallocated == left
+
+
+def test_next_cycle_contribution_revision_is_not_used():
+    # case_59 as_of 2026-07-24: ad-limit_738 ($11.45, effective 07-25, "not approved") must not replace $9.20.
+    c = {(x.ad_id, x.scope_id): x for x in _run(_scored("case_59"))[0]}[("ad_101", "scope_340")]
+    assert (c.unit_value, c.unit_value_source, c.projected_outcomes, c.projected_net) == (9.2, "ad-limit_737", 21, 46.65)

@@ -25,7 +25,23 @@ def allocate(cands: list[Candidate], budget: float, objective: str) -> tuple[lis
     budget_left = math.floor(budget + 1e-9)
     scope_left: dict[str, float] = {}
     allocs: list[Allocation] = []
-    for c in sorted((c for c in cands if c.fundable), key=lambda c: (c.rank_key(objective), c.scope_id, c.ad_id)):
+    ranked = sorted((c for c in cands if c.fundable), key=lambda c: (c.rank_key(objective), c.scope_id, c.ad_id))
+    if any(c.reservation_price is not None for c in ranked):
+        # Full-budget reservations are alternatives: book at most one, at its full price, and only if
+        # every cap leaves room for the whole booking. Otherwise leave the money unallocated.
+        for c in ranked:
+            p = c.reservation_price
+            if p is None:
+                continue
+            room = min(x for x in (c.ad_cap, c.scope_cap, budget_left,
+                                   c.ad_capacity_units * c.spend / c.outcomes
+                                   if c.ad_capacity_units is not None and c.outcomes else None) if x is not None)
+            if room + 1e-9 >= p and p == math.floor(p):
+                allocs.append(Allocation(c.ad_id, c.scope_id, int(p), "reservation"))
+                budget_left -= int(p)
+                break
+        return allocs, budget_left
+    for c in ranked:
         if budget_left <= 0:
             break
         if c.scope_id not in scope_left:

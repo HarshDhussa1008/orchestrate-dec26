@@ -13,6 +13,7 @@ candidate's primary metric pending; a pending secondary makes meets_limit None.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field
 
 import pandas as pd
@@ -50,12 +51,19 @@ class Candidate:
     limit_refs: list[str] = field(default_factory=list)
     pending_until: str | None = None  # latest settles_on among pending reports
     flags: list[str] = field(default_factory=list)
+    # Signed per-ad contribution (net_value requests whose request row has no outcome_value_usd)
+    unit_value: float | None = None
+    unit_value_source: str | None = None
+    reservation_price: float | None = None   # full-budget reservation: all-or-nothing booking
+    projected_outcomes: int | None = None
+    projected_net: float | None = None
 
     @property
     def fundable(self) -> bool:
         return (self.client and self.eligible and self.primary_status == "confirmed"
                 and (self.outcomes or 0) > 0 and self.meets_limit is True
-                and self.max_fundable() > 0)
+                and self.max_fundable() > 0
+                and (self.projected_net is None or self.projected_net > 0))
 
     def max_fundable(self) -> float:
         caps = [c for c in (self.scope_cap, self.ad_cap) if c is not None]
@@ -69,6 +77,8 @@ class Candidate:
         if not self.outcomes or not self.spend:
             return math.inf
         if objective == "net_value":
+            if self.projected_net is not None and self.reservation_price:
+                return -self.projected_net / self.reservation_price  # projected reservation net per dollar
             return -(self.primary_value or 0) / self.spend          # net value per dollar
         return self.spend / self.outcomes                           # cost per outcome (also for max outcomes)
 
@@ -143,6 +153,54 @@ def summarize(case: pd.Series, ev: dict[str, pd.DataFrame], delivery_ids: list[s
     return r
 
 
+_LIMIT_TERMS = re.compile(r"Signed account finance terms for this full \$([\d,]+(?:\.\d+)?) booking\. "
+                          r"Contribution is \$(\d+(?:\.\d+)?) per qualifying", re.I)
+_QUESTION_TERMS = re.compile(r"signed contribution terms published and effective on (\d{4}-\d{2}-\d{2}) are (.+?)\.(?:\s|$)",
+                             re.I)
+_AD_TERM = re.compile(r"\$(\d+(?:\.\d+)?)(?: per qualifying \w+)? for (ad_\d+)")
+
+
+def signed_terms(case: pd.Series, limit_row: pd.Series | None, ad_id: str) -> dict | None:
+    """Per-ad signed contribution for a net_value request that has no outcome_value_usd.
+
+    Two sources, both cut to as_of:
+      * the ad limit in force for (scope, ad): "Signed account finance terms for this full $P booking.
+        Contribution is $V per qualifying order ... before the per-order incentive" -> a full-budget
+        reservation at price P (a later "next-cycle revision" is not in force, so it is never read);
+      * the question: "signed contribution terms published and effective on D are $V for ad_X ..."
+        -> used only if D <= as_of. These already net out credits, and such requests carry no incentive.
+    """
+    if limit_row is not None and isinstance(limit_row.get("reason"), str):
+        m = _LIMIT_TERMS.search(limit_row["reason"])
+        if m:
+            return {"value": float(m.group(2)), "price": float(m.group(1).replace(",", "")),
+                    "source": limit_row["limit_id"]}
+    m = _QUESTION_TERMS.search(str(case[REQ.question]))
+    if m and pd.Timestamp(m.group(1)) <= pd.Timestamp(case[REQ.as_of]):
+        for v, ad in _AD_TERM.findall(m.group(2)):
+            if ad == ad_id:
+                return {"value": float(v), "price": None, "source": f"question terms effective {m.group(1)}"}
+    return None
+
+
+def _apply_signed_terms(c: Candidate, case: pd.Series, limit_row: pd.Series | None) -> None:
+    if case[REQ.objective] != "net_value" or _num(case.get(REQ.outcome_value_usd)) is not None:
+        return
+    t = signed_terms(case, limit_row, c.ad_id)
+    if t is None:
+        return
+    inc = _num(case.get(REQ.incentive_cost_usd)) or 0.0
+    c.unit_value, c.unit_value_source, c.reservation_price = t["value"], t["source"], t["price"]
+    c.flags = [f for f in c.flags if f != "outcome_value_missing"]
+    if c.primary_status == "confirmed" and c.outcomes is not None:
+        c.primary_value = round(c.outcomes * (t["value"] - inc) - c.spend, 2)
+        if t["price"] is not None and c.spend:
+            # Request's own formula: whole outcomes = floor(price * outcomes / spend), then
+            # outcomes * (contribution - incentive) - price.
+            c.projected_outcomes = int(math.floor(t["price"] * c.outcomes / c.spend + 1e-9))
+            c.projected_net = round(c.projected_outcomes * (t["value"] - inc) - t["price"], 2)
+
+
 def build_candidates(case: pd.Series, ev: dict[str, pd.DataFrame]) -> list[Candidate]:
     scopes = ev["scopes"].set_index("scope_id")
     ads = ev["ads"]
@@ -159,5 +217,6 @@ def build_candidates(case: pd.Series, ev: dict[str, pd.DataFrame]) -> list[Candi
             c.limit_refs.append(lim["limit_id"])
         for k, v in summarize(case, ev, list(grp["delivery_id"])).items():
             setattr(c, k, v)
+        _apply_signed_terms(c, case, limits.loc[(sid, ad)] if (sid, ad) in limits.index else None)
         cands.append(c)
     return cands

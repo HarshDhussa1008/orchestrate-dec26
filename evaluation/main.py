@@ -12,7 +12,8 @@ the asks that it itself identified.)
 
 Verdicts per case:
   FAIL  any hard check fails (cutoff leak, foreign evidence, cap/limit/budget/eligibility
-        violation, secondary limit not confirmed for a funded ad, wrong metric, pending shown as a number)
+        violation, secondary limit not confirmed for a funded ad, wrong metric, pending shown as a number,
+        a funded pair ranked below an unfunded better one, a reservation booked wrongly)
   WARN  only soft findings (fallback narrative, unanswered asks, numbers in the rationale not
         traceable to evidence, unused fundable capacity, overlong rationale)
   PASS  nothing found
@@ -107,6 +108,37 @@ class CaseTruth:
         self.client_ads = set(ads[(ads.campaign_id == req.campaign_id) & (ads.ad_source == "campaign")].ad_id)
         self.case_ads = set(ads[ads.campaign_id == req.campaign_id].ad_id) | set(self.deliv.ad_id)
         self.pairs = {k: self.metrics(list(g.delivery_id)) for k, g in self.deliv.groupby(["ad_id", "scope_id"])}
+        if req.objective == "net_value" and pd.isna(req.outcome_value_usd):
+            for (ad, sid), m in self.pairs.items():
+                self._signed(ad, sid, m)
+
+    def _signed(self, ad: str, sid: str, m: dict) -> None:
+        """Signed per-ad contribution when the request row has no outcome value. Read either from the
+        ad limit in force ("Signed account finance terms for this full $P booking. Contribution is $V
+        ...": a full-budget reservation) or from the question's dated terms if effective by as_of."""
+        req, v, price = self.req, None, None
+        if (sid, ad) in self.lim.index:
+            reason = str(self.lim.loc[(sid, ad)].reason or "")
+            if reason.startswith("Signed account finance terms"):
+                pm = re.search(r"full \$([\d,.]+) booking", reason)
+                vm = re.search(r"Contribution is \$([\d.]+)", reason)
+                if pm and vm:
+                    price, v = float(pm.group(1).rstrip(".").replace(",", "")), float(vm.group(1))
+        if v is None:
+            q = str(req.question)
+            dm = re.search(r"published and effective on (\d{4}-\d{2}-\d{2})", q)
+            if dm and dm.group(1) <= req.as_of:
+                am = re.search(r"\$([\d.]+)(?: per qualifying unit)? for " + re.escape(ad) + r"\b", q)
+                if am:
+                    v = float(am.group(1))
+        if v is None or m["outcomes"] is None:
+            return
+        inc = req.incentive_cost_usd if pd.notna(req.incentive_cost_usd) else 0.0
+        m["unit_value"], m["price"] = v, price
+        m["p_value"] = round(m["outcomes"] * (v - inc) - m["spend"], 2)
+        if price is not None and m["spend"]:
+            m["proj_outcomes"] = math.floor(price * m["outcomes"] / m["spend"] + 1e-9)
+            m["proj_net"] = round(m["proj_outcomes"] * (v - inc) - price, 2)
 
     def metrics(self, dids: list[str]) -> dict:
         r, req = self.req, self.req
@@ -155,11 +187,14 @@ class CaseTruth:
     def fundable(self, ad: str, sid: str) -> bool:
         m = self.pairs.get((ad, sid))
         return bool(m and ad in self.client_ads and self.scopes.loc[sid, "eligible"] == 1
-                    and m["p_status"] == "confirmed" and (m["outcomes"] or 0) > 0 and m["meets"] is True)
+                    and m["p_status"] == "confirmed" and (m["outcomes"] or 0) > 0 and m["meets"] is True
+                    and (m.get("proj_net") is None or m["proj_net"] > 0))
 
     def rank(self, ad: str, sid: str) -> float:
         m = self.pairs[(ad, sid)]
         if self.req.objective == "net_value":
+            if m.get("proj_net") is not None:
+                return -m["proj_net"] / m["price"]
             return -(m["p_value"] or 0) / m["spend"]
         return m["spend"] / m["outcomes"]
 
@@ -169,6 +204,7 @@ class CaseTruth:
 def _nums(text: str) -> list[float]:
     t = re.sub(r"\b(?:case|campaign|scope|delivery|ad|ad-limit|outcome-report|secondary-report|ab-test|arm|"
                r"video-segment)_\d+\b", " ", text)
+    t = re.sub(r"[\w./-]+\.(?:jpe?g|png|gif|webp|mp4|mov|pdf|csv|json)\b", " ", t, flags=re.I)  # file names
     t = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", t)                   # ISO dates
     t = re.sub(r"\b\d{1,2}:\d{2}\b", " ", t)                        # timestamps
     return [float(x.replace(",", "")) for x in re.findall(r"(?<![\w.])\d[\d,]*(?:\.\d+)?", t)]
@@ -217,6 +253,67 @@ def _grounded_set(truth: CaseTruth, row: dict) -> set[float]:
     for _, s in truth.deliv.iterrows():
         vals |= {float(s.impressions), float(s.clicks)}
     return vals
+
+
+def _reported_set(raw: Raw, truth: CaseTruth) -> set[float]:
+    """Every number in a row the case could see by as_of: its own deliveries and the peer benchmark
+    deliveries, plus their outcome, secondary, A/B and video-segment rows (non-authoritative rows
+    included: a rationale may quote a figure in order to reject it)."""
+    a, dids = truth.req.as_of, truth.dids | truth.peer_dids
+    frames = [raw.deliv[raw.deliv.delivery_id.isin(dids)]]
+    for df in (raw.out, raw.sec, raw.ab, raw.seg):
+        frames.append(df[df.delivery_id.isin(dids) & (df.reported_on <= a)])
+    vals: set[float] = set()
+    ads = raw.ads[raw.ads.ad_id.isin(truth.case_ads)]          # ad copy quoted in creative advice
+    for col in ads.select_dtypes("object").columns:
+        for txt in ads[col].dropna():
+            vals |= set(_nums(str(txt)))
+    for df in frames:
+        for col in df.select_dtypes("number").columns:
+            if not col.startswith("_"):
+                vals |= {float(v) for v in df[col].dropna()}
+    return vals
+
+
+def _derived_values(truth: CaseTruth, row: dict) -> list[float]:
+    """One arithmetic step (+ - x /) between two core facts: request terms, allocations, and each
+    pair's spend / outcomes / value / secondary rate / per-$100 and per-outcome rates. A number
+    matched only here is reported as derived, not warned about. It is deliberately one step: wider
+    search would start matching invented numbers by coincidence."""
+    req = truth.req
+    core = {float(req.budget_usd), float(req.secondary_limit_pct), float(row["unallocated_budget_usd"]), 100.0}
+    for x in ("outcome_value_usd", "incentive_cost_usd"):
+        if pd.notna(req[x]):
+            core.add(float(req[x]))
+    if pd.notna(req.outcome_value_usd) and pd.notna(req.incentive_cost_usd):
+        core.add(float(req.outcome_value_usd - req.incentive_cost_usd))
+    core |= {float(a["allocation_usd"]) for a in row["allocations_json"]}
+    for m in truth.pairs.values():
+        for k in ("spend", "outcomes", "p_value", "s_value"):
+            if m[k] is not None:
+                core.add(float(m[k]))
+        if m["outcomes"] and m["spend"]:
+            core |= {round(100 * m["outcomes"] / m["spend"], 2), round(m["spend"] / m["outcomes"], 2)}
+    for c in row["comparisons_json"]:
+        for k in ("estimated_cost_usd", "available_for_test_usd"):
+            if c.get(k) is not None:
+                core.add(float(c[k]))
+    core_l = sorted(core)
+    out = set()
+    for i, x in enumerate(core_l):
+        for y in core_l[i:]:
+            out |= {round(x + y, 2), round(abs(x - y), 2), round(x * y, 2)}
+            if y:
+                out.add(round(x / y, 2))
+            if x:
+                out.add(round(y / x, 2))
+    return sorted(out)
+
+
+def _is_derived(x: float, derived: list[float]) -> bool:
+    import bisect
+    i = bisect.bisect_left(derived, x - 0.011)
+    return i < len(derived) and derived[i] <= x + 0.011
 
 
 def _is_grounded(x: float, vals: set[float]) -> bool:
@@ -295,6 +392,31 @@ def evaluate_case(raw: Raw, req: pd.Series, row: dict | None, trace: dict | None
         if sid in truth.scopes.index and pd.notna(truth.scopes.loc[sid, "max_spend_usd"]) \
                 and tot > truth.scopes.loc[sid, "max_spend_usd"] + 1e-9:
             hard.append(f"LIMIT: {sid} total ${tot} > scope cap ${truth.scopes.loc[sid, 'max_spend_usd']}")
+    # objective order (hard): a funded pair must not rank below a fundable pair left completely unfunded
+    # that had room for money. Full-budget reservations: at most one, at full price, the best projected one.
+    funded_keys = {(a["ad_variant_id"], a["scope"]["scope_id"]): a["allocation_usd"] for a in allocs}
+    fund = [k for k in truth.pairs if truth.fundable(*k)]
+    if any(truth.pairs[k].get("price") is not None for k in truth.pairs):
+        if len(allocs) > 1:
+            hard.append(f"OBJECTIVE: {len(allocs)} reservations booked; they are alternatives (at most one)")
+        for (ad, sid), amt in funded_keys.items():
+            m = truth.pairs.get((ad, sid), {})
+            if m.get("price") is not None and abs(amt - m["price"]) > 0.01:
+                hard.append(f"OBJECTIVE: {ad}@{sid} booked at ${amt:g}, reservation price is ${m['price']:g}")
+            if m.get("proj_net") is not None and m["proj_net"] <= 0:
+                hard.append(f"OBJECTIVE: {ad}@{sid} booked with projected net value ${m['proj_net']:g} (not positive)")
+    for x, amt in funded_keys.items():
+        if x not in truth.pairs or not truth.fundable(*x):
+            continue
+        for y in fund:
+            if y in funded_keys or truth.rank(*y) >= truth.rank(*x) - 1e-9:
+                continue
+            sc = truth.scopes.loc[y[1], "max_spend_usd"]
+            scope_room = (sc - per_scope[y[1]] + (amt if x[1] == y[1] else 0)) if pd.notna(sc) else math.inf
+            if min(truth.cap(*y), scope_room) >= 1:
+                hard.append(f"OBJECTIVE: {x[0]}@{x[1]} funded ahead of better-ranked {y[0]}@{y[1]} "
+                            f"({req.objective})")
+                break
     # unused fundable capacity (soft): money left while a fundable pair still had room
     left = float(row["unallocated_budget_usd"])
     if left >= 1:
@@ -361,8 +483,12 @@ def evaluate_case(raw: Raw, req: pd.Series, row: dict | None, trace: dict | None
     words = len(row["rationale"].split())
     if words > 120:
         soft.append(f"LENGTH: rationale {words} words")
-    vals = _grounded_set(truth, row)
+    vals = _grounded_set(truth, row) | _reported_set(raw, truth)
     ung = sorted({x for x in _nums(row["rationale"]) if not _is_grounded(x, vals)})
+    derived = _derived_values(truth, row) if ung else []
+    der = [x for x in ung if _is_derived(x, derived)]
+    ung = [x for x in ung if x not in der]
+    steps["grounding"] = {"derived_one_step": der, "untraceable": ung}
     if ung:
         soft.append(f"GROUNDING: numbers in rationale not traceable to evidence: {ung[:6]}")
     steps["reasoning"] = (f"{len(row['decision_metrics_json'])} metric rows recomputed, {len(mism)} mismatches; "
@@ -441,6 +567,10 @@ def write_report(results: list[dict], file_problems: list[str], meta: dict, path
                                    if not file_problems else "; ".join(file_problems[:10])), "",
           "Hard findings by type: " + (", ".join(f"{k} {c}" for k, c in hard_kinds.most_common()) or "none") + ".",
           "Soft findings by type: " + (", ".join(f"{k} {c}" for k, c in soft_kinds.most_common()) or "none") + ".", "",
+          f"Rationale numbers: {sum(len(r['steps'].get('grounding', {}).get('derived_one_step', [])) for r in results)} "
+          f"accepted as one-step arithmetic on case facts; "
+          f"{sum(len(r['steps'].get('grounding', {}).get('untraceable', [])) for r in results)} untraceable "
+          f"(in {sum(bool(r['steps'].get('grounding', {}).get('untraceable')) for r in results)} cases).", "",
           "## How each case is reviewed", "",
           "The evaluator re-reads the raw SQLite tables and re-implements the cutoff, versioning, metric and cap logic "
           "independently of the agent (it imports none of the agent's metric or allocation code).", "",
@@ -450,10 +580,17 @@ def write_report(results: list[dict], file_problems: list[str], meta: dict, path
           "- **Reasoning.** Each decision-metric row is recomputed from the qualifying, latest-by-cutoff reports "
           "(status, value, `meets_limit`); pending values must be `null`. Completed A/B tests visible at `as_of` must all be "
           "analyzed, with arm results matching a recomputation. Proposed-test cost and budget fit must be internally "
-          "consistent. Numbers in the rationale must be traceable to evidence. Every ask in the request must be answered.",
+          "consistent. Every number in the rationale must be traceable: either reported in a row the case could see "
+          "(its own or peer-benchmark deliveries and their outcome, secondary, A/B and video-segment rows) or one arithmetic "
+          "step (+ − × ÷) from core facts (request terms, allocations, pair spend/outcomes/value/rates). One-step derived "
+          "numbers are counted but not warned about; anything else is a GROUNDING warning. Every ask in the request must "
+          "be answered.",
           "- **Decision.** The budget must reconcile; every funded pair must be a client ad in an eligible scope with a "
           "confirmed primary result and a secondary metric confirmed to meet the limit; ad limits in force, fulfillment "
-          "capacity and scope caps must hold. Unallocated money while a fundable pair still had room is flagged.", "",
+          "capacity and scope caps must hold. A funded pair must not rank below a better fundable pair left unfunded "
+          "(objective order; signed per-ad contributions from the ad limit in force or dated question terms are used when "
+          "the request has no outcome value; full-budget reservations are booked at most once, at full price, only with "
+          "positive projected net value). Unallocated money while a fundable pair still had room is flagged.", "",
           "## Five weakest plans", ""]
     for r in weakest:
         L.append(f"- **{r['case_id']}** ({r['verdict']}, weakness {r['weakness']}): " +
@@ -476,8 +613,8 @@ def main():
     ap.add_argument("--no-traces", action="store_true")
     ap.add_argument("--report", default=str(CODE / "evaluation" / "evaluation.md"))
     a = ap.parse_args()
-    run = Path(a.run) if a.run else None
-    out = Path(a.output) if a.output else REPO / json.loads((run / "run.json").read_text())["output"]
+    run = Path(a.run).resolve() if a.run else None
+    out = Path(a.output).resolve() if a.output else REPO / json.loads((run / "run.json").read_text())["output"]
     reqs = pd.read_csv(DATA / ("marketing_requests.csv" if a.which == "scored" else "sample_marketing_requests.csv"))
     reqs["as_of"] = pd.to_datetime(reqs.as_of).dt.strftime("%Y-%m-%d")   # raw tables store ISO TEXT dates
     raw = Raw()

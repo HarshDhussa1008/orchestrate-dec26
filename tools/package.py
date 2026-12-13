@@ -1,6 +1,6 @@
 """Build and verify the submission archives (run from anywhere).
 
-  python3 code/tools/package.py code --run final-500     # -> ./code.zip
+  python3 code/tools/package.py code --run final-500-v2  # -> ./code.zip
   python3 code/tools/package.py transcript                # -> ./agent-trace.zip and ./chat_transcript.zip
 
 code.zip: the contents of code/ (so evaluation/evaluation.md sits at the archive root), plus the
@@ -145,6 +145,6 @@ def build_transcript() -> Path:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["code", "transcript"])
-    ap.add_argument("--run", default="final-500")
+    ap.add_argument("--run", default="final-500-v2")
     a = ap.parse_args()
     build_code(a.run) if a.what == "code" else build_transcript()

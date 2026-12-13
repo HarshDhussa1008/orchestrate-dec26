@@ -184,6 +184,10 @@ def build_facts(case: pd.Series, ev: dict, cands: list[Candidate], allocs, unall
                                  "secondary_num", "secondary_den", "secondary_value", "secondary_status",
                                  "meets_limit", "pending_until", "fundable", "outcome_refs", "secondary_refs",
                                  "limit_refs", "flags")}
+        if c.unit_value is not None:
+            row.update({"signed_unit_value": c.unit_value, "signed_terms_source": c.unit_value_source,
+                        "reservation_price": c.reservation_price, "projected_outcomes": c.projected_outcomes,
+                        "projected_net_value": c.projected_net})
         row["scope"] = scope_label(c.scope_id)
         if c.outcomes and c.spend:
             row["outcomes_per_100_usd"] = round(100 * c.outcomes / c.spend, 2)

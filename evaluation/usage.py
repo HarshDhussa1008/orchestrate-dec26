@@ -18,7 +18,7 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--report", default=str(CODE / "evaluation" / "usage_report.md"))
     a = ap.parse_args()
-    run = Path(a.run)
+    run = Path(a.run).resolve()
     meta = json.loads((run / "run.json").read_text())
     calls = [json.loads(line) for line in (run / "llm_calls.jsonl").read_text().splitlines() if line.strip()]
     n_req = meta["n_requests"]
@@ -68,9 +68,14 @@ def main():
             allnew[k] += v
     L.append(line("**Total**", allnew))
     L += ["", "## Replies replayed from the on-disk cache", "",
-          "These requests had byte-identical prompts in an earlier run (the 20-request pilot, or a run stopped at 60/500 "
-          "after a retrieval fix); the reply was replayed with no model call. Their tokens were spent in those runs and are "
-          "listed so that the total behind the submitted plans is complete.", "", hdr]
+          "These requests had byte-identical prompts in an earlier run of the same prompt version (the 20-request pilot, "
+          "a full run stopped at 60/500 for a retrieval fix, a full run cut short by the plan's usage limit, or the full "
+          "run before the signed-contribution fix); the reply was replayed with no model call. Their tokens were spent in "
+          "those runs and are listed so that the total behind the submitted plans is complete.", "",
+          "Not included: development calls under earlier prompt versions (pilots plan-v1 to plan-v3.2, $2.96 at list "
+          "price) and calls that failed outright when the usage limit was hit (no tokens returned). Across every run of the "
+          "project, new model calls total $22.26 at list price: pilots $2.96, the limit-hit run $13.22 (its replies are reused "
+          "above), the first complete run $5.63 and this run $0.45.", "", hdr]
     for (prov, model), d in per.items():
         L.append(line(f"{model}", d["replay"]))
         for k, v in d["replay"].items():

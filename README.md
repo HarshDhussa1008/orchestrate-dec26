@@ -24,11 +24,11 @@ From the repository root:
 python3 code/main.py                                        # 500 scored requests -> ./output.csv
 python3 code/evaluation/main.py --run code/runs/<run_id>    # -> code/evaluation/evaluation.md (+ .json)
 python3 code/evaluation/usage.py --run code/runs/<run_id>   # -> code/evaluation/usage_report.md
-python3 -m pytest -q code/tests                             # 23 tests
+python3 -m pytest -q code/tests                             # 27 tests
 ```
 
 `main.py` prints the run id and writes `code/runs/<run_id>/` with one trace per case (`traces/<case_id>.json`), the
-model-call ledger (`llm_calls.jsonl`) and `run.json`. The submitted run is `code/runs/final-500/`. `output.csv` is
+model-call ledger (`llm_calls.jsonl`) and `run.json`. The submitted run is `code/runs/final-500-v2/`. `output.csv` is
 written to the repository root only by a full scored run with no failed cases. Partial runs (`--limit 20`,
 `--cases case_80 case_76`, `--which sample`) write inside their run directory. Choose backends with
 `ORCH_LLM=claude-cli,ollama` (default), `ORCH_LLM=ollama`, or `ORCH_LLM=offline` (no model; tests only).
@@ -63,6 +63,11 @@ data:
 **2. Deterministic decision** (`agent/metrics.py`, `agent/allocator.py`).
 - Metrics per (ad, scope): cost per outcome = spend / qualifying outcomes; net value = outcomes × (value − incentive) −
   spend, ranked per dollar; max confirmed outcomes = count. Secondary rate = numerator / denominator × 100.
+- Signed per-ad contributions: 16 net-value requests have no `outcome_value_usd`. The value per outcome is then read
+  from the ad limit in force ("Signed account finance terms for this full $P booking. Contribution is $V …"), or from
+  dated terms in the question if they are effective by `as_of`. "Next-cycle" revisions that take effect after `as_of`
+  are never used. Limit-based terms are full-budget reservations, booked at most once and at full price, and only with
+  positive projected net value: floor(P × outcomes / spend) × (V − incentive) − P.
 - An (ad, scope) pair is fundable only if all of these hold: a client ad, in an eligible scope, with a confirmed
   primary result, and a secondary metric *confirmed* to meet the limit. A pending secondary blocks funding.
 - Greedy fill in rank order, up to the lowest of: the ad limit in force, fulfilment capacity (units × observed cost per
@@ -124,12 +129,15 @@ versioning, metric and cap logic. For each scored case it checks:
   - Every completed test visible at `as_of` is analyzed, with matching arm results.
   - Proposed-test cost and budget fit are consistent.
   - Every ask is answered.
-  - Numbers in the rationale are traceable to evidence.
+  - Numbers in the rationale are traceable: either reported in a row visible to the case, or one arithmetic step
+    from core facts.
 - **Decision.**
   - The budget reconciles.
   - Funded pairs are client ads in eligible scopes, with confirmed primary results and secondary metrics that meet the
     limit.
   - Ad limits in force, capacity and scope caps hold.
+  - Objective order: no funded pair may rank below a better fundable pair left unfunded. Reservations are booked at
+    most once, at full price, with positive projected net value.
   - Unused fundable capacity is flagged.
 
 Verdict per case: FAIL if a hard check fails, WARN if only soft findings, otherwise PASS.
@@ -138,6 +146,8 @@ The evaluator was itself checked in two ways:
 - On the 37 worked sample plans it finds no hard failures.
 - Five deliberately broken plans are all failed: over an ad limit, a post-cutoff citation, funding an ad that misses
   its limit, an unreconciled budget, and a wrong metric (`tests/test_evaluator.py`).
+- It also caught a real agent bug: before the signed-contribution fix, 16 net-value plans failed (METRICS on all 16,
+  OBJECTIVE on 8). The fixed run has 0 failures.
 
 ## Cost and nondeterminism
 
@@ -165,5 +175,5 @@ code/
   evaluation/usage.py     usage report -> usage_report.md
   tools/                  compare_samples.py, package.py (builds code.zip / chat_transcript.zip)
   tests/                  cutoff rules, engine vs worked plans, LLM layer, evaluator
-  runs/final-500/         scored run: traces/, llm_calls.jsonl, run.json
+  runs/final-500-v2/      scored run: traces/, llm_calls.jsonl, run.json
 ```
